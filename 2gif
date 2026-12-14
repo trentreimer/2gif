@@ -1,0 +1,188 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+fps=15
+loop=0
+scale_filter="scale=w='min(480,iw)':h='min(480,ih)':force_original_aspect_ratio=decrease:flags=lanczos"
+
+die() {
+  printf '%s: %s\n' "${0##*/}" "$*" >&2
+  exit 1
+}
+
+usage() {
+  printf 'Usage: %s [options] INPUT [OUTPUT.gif]\n\n' "${0##*/}"
+  printf 'Convert INPUT to an animated GIF using a generated colour palette.\n\n'
+  printf 'Options:\n'
+  printf '  -fps={num}              Frames per second (default: 15)\n'
+  printf '  -loop={num}             Loop count: 0 = infinite, -1 = no loop (default: 0)\n'
+  printf '  -scale={width}          Scale width, preserving aspect ratio\n'
+  printf '  -scale={width:height}   Scale to explicit dimensions (height -1 preserves ratio)\n'
+  printf '  -h, --help              Show this help and exit\n\n'
+  printf 'Output:\n'
+  printf '  If OUTPUT.gif is the last filename supplied, it becomes the output path.\n'
+  printf "  Otherwise the input's extension is replaced with .gif.\n\n"
+  printf 'Scale defaults to capping the larger dimension at 480 without upscaling.\n'
+  printf 'Other option spellings such as -fps 24, fps=24, and fps 24 are also accepted.\n'
+}
+
+set_fps() {
+  local value=$1
+  [[ $value =~ ^([0-9]+([.][0-9]+)?|[.][0-9]+)$ ]] || die "Invalid fps value: '$value'"
+  [[ $value =~ ^0*([.]0*)?$ ]] && die "Invalid fps value: '$value'"
+  fps=$value
+}
+
+set_loop() {
+  local value=$1
+  [[ $value =~ ^(-1|[0-9]+)$ ]] || die "Invalid loop value: '$value' (expected -1 or an integer >= 0)"
+  loop=$value
+}
+
+set_scale() {
+  local value=$1 width height
+  if [[ $value =~ ^[0-9]+$ ]]; then
+    [[ $value =~ ^0+$ ]] && die "Invalid scale value: '$value'"
+    scale_filter="scale=${value}:-1:flags=lanczos"
+  elif [[ $value =~ ^([0-9]+):([0-9]+|-1)$ ]]; then
+    width=${BASH_REMATCH[1]}
+    height=${BASH_REMATCH[2]}
+    [[ $width =~ ^0+$ ]] && die "Invalid scale value: '$value'"
+    [[ $height != -1 && $height =~ ^0+$ ]] && die "Invalid scale value: '$value'"
+    scale_filter="scale=${width}:${height}:flags=lanczos"
+  else
+    die "Invalid scale value: '$value' (expected W or W:H)"
+  fi
+}
+
+compute_default_output() {
+  local path=$1 dir base stem
+  if [[ $path == */* ]]; then
+    dir=${path%/*}
+    base=${path##*/}
+    [[ -z $dir ]] && dir=/
+  else
+    dir=.
+    base=$path
+  fi
+  if [[ $base == ?*.* ]]; then
+    stem=${base%.*}
+  else
+    stem=$base
+  fi
+  if [[ $dir == / ]]; then
+    output="/${stem}.gif"
+  else
+    output="${dir}/${stem}.gif"
+  fi
+}
+
+declare -a positionals=()
+while (( $# > 0 )); do
+  arg=$1
+  shift
+  case "$arg" in
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    -fps|fps)
+      (( $# > 0 )) || die "Missing value for $arg"
+      set_fps "$1"
+      shift
+      ;;
+    -fps=*|fps=*)
+      set_fps "${arg#*=}"
+      ;;
+    -loop|loop)
+      (( $# > 0 )) || die "Missing value for $arg"
+      set_loop "$1"
+      shift
+      ;;
+    -loop=*|loop=*)
+      set_loop "${arg#*=}"
+      ;;
+    -scale|scale)
+      (( $# > 0 )) || die "Missing value for $arg"
+      set_scale "$1"
+      shift
+      ;;
+    -scale=*|scale=*)
+      set_scale "${arg#*=}"
+      ;;
+    --)
+      while (( $# > 0 )); do
+        positionals+=("$1")
+        shift
+      done
+      ;;
+    -*)
+      die "Unknown option: $arg"
+      ;;
+    *)
+      positionals+=("$arg")
+      ;;
+  esac
+done
+
+if (( ${#positionals[@]} < 1 )); then
+  usage >&2
+  exit 1
+fi
+
+if (( ${#positionals[@]} > 2 )); then
+  die "Too many filenames supplied"
+fi
+
+input=${positionals[0]}
+if (( ${#positionals[@]} == 2 )); then
+  output=${positionals[1]}
+  [[ ${output,,} == *.gif ]] || die "Output filename must end in .gif: $output"
+fi
+
+[[ -n $input ]] || die "Input filename cannot be empty"
+[[ -e $input ]] || die "Input file not found: $input"
+[[ -f $input ]] || die "Input is not a regular file: $input"
+[[ -r $input ]] || die "Input file is not readable: $input"
+
+if (( ${#positionals[@]} == 1 )); then
+  compute_default_output "$input"
+fi
+
+if [[ -e $output && $output -ef $input ]]; then
+  die "Output file must differ from input file: $output"
+fi
+if [[ -d $output ]]; then
+  die "Output path is a directory: $output"
+fi
+
+command -v ffmpeg >/dev/null 2>&1 || die "ffmpeg not found in PATH"
+
+overwrite=0
+if [[ -e $output || -L $output ]]; then
+  if [[ ! -t 0 ]]; then
+    die "Output file already exists; refusing to overwrite in non-interactive mode: $output"
+  fi
+  printf 'Warning: output file already exists: %s\nOverwrite? [y/N] ' "$output" >&2
+  if ! IFS= read -r answer; then
+    printf '\n' >&2
+    exit 1
+  fi
+  case "$answer" in
+    y|Y)
+      overwrite=1
+      ;;
+    *)
+      printf 'Aborted; existing output left unchanged.\n' >&2
+      exit 1
+      ;;
+  esac
+fi
+
+filter="fps=${fps},${scale_filter},split[s0][s1];[s0]palettegen[p];[s1][p]paletteuse"
+
+if (( overwrite )); then
+  ffmpeg -nostdin -y -i "$input" -an -vf "$filter" -loop "$loop" "$output"
+else
+  ffmpeg -nostdin -i "$input" -an -vf "$filter" -loop "$loop" "$output"
+fi
